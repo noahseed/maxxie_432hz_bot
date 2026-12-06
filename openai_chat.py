@@ -1,11 +1,27 @@
 """Réponses OpenAI aux textes privés, sans dépendance externe."""
 import json
 import os
+from time import monotonic
 from http.client import HTTPSConnection, HTTPException
 
 
 class OpenAIError(Exception):
     pass
+
+
+ANSWER_TIMEOUT_SECONDS = 30
+RESPONSE_LIMIT_BYTES = 2_000_000
+
+
+def _remaining(deadline):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def _timeout_error():
+    return OpenAIError('Délai de réponse IA dépassé. Réessayez ou utilisez /recherche.')
 
 
 class OpenAIChat:
@@ -19,25 +35,48 @@ class OpenAIChat:
         model = os.environ.get('OPENAI_MODEL', '').strip()
         return cls(key, model) if key and model else None
 
-    def _request(self, payload):
-        connection = HTTPSConnection('api.openai.com', timeout=30)
+    def _request(self, payload, deadline):
+        connection = HTTPSConnection('api.openai.com', timeout=_remaining(deadline))
         try:
+            connection.connect()
+            sock = connection.sock
+            sock.settimeout(_remaining(deadline))
             connection.request('POST', '/v1/responses', json.dumps(payload).encode(),
                                {'Authorization': 'Bearer ' + self.key, 'Content-Type': 'application/json'})
-            response = connection.getresponse()
-            body = response.read(2_000_000)
-            if response.status != 200:
-                raise OpenAIError('Service IA indisponible. Réessayez plus tard.')
+            sock.settimeout(_remaining(deadline))
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise OpenAIError('Service IA indisponible. Réessayez plus tard.')
+                body = bytearray()
+                while len(body) <= RESPONSE_LIMIT_BYTES and not response.isclosed():
+                    # Recalculer le délai entre deux lectures évite qu'un flux
+                    # lent réinitialise le budget à chaque fragment.
+                    sock.settimeout(_remaining(deadline))
+                    chunk = response.read1(min(65_536, RESPONSE_LIMIT_BYTES + 1 - len(body)))
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                if len(body) > RESPONSE_LIMIT_BYTES:
+                    raise ValueError('Réponse trop longue')
+            _remaining(deadline)
             result = json.loads(body)
             if result.get('status') != 'completed':
                 raise OpenAIError('La réponse IA n’a pas pu être terminée. Essayez une question plus courte.')
             return result
+        except TimeoutError:
+            raise
         except (OSError, HTTPException, ValueError, TypeError, AttributeError):
             raise OpenAIError('Service IA indisponible. Réessayez plus tard.') from None
         finally:
             connection.close()
 
     def answer(self, text, catalogue=None):
+        try:
+            return self._answer(text, catalogue, monotonic() + ANSWER_TIMEOUT_SECONDS)
+        except TimeoutError:
+            raise _timeout_error() from None
+
+    def _answer(self, text, catalogue, deadline):
         from ai_catalogue import TOOL
         instructions = (
             'Tu es l’assistant IA du bot Maxxie 432Hz. Réponds en français, avec chaleur et concision, en texte simple. '
@@ -58,7 +97,9 @@ class OpenAIChat:
                 payload.update(tools=[TOOL], parallel_tool_calls=False,
                                tool_choice='none' if turn == 3 else 'auto',
                                include=['reasoning.encrypted_content'])
-            result = self._request(payload)
+            _remaining(deadline)
+            result = self._request(payload, deadline)
+            _remaining(deadline)
             output = result.get('output', [])
             calls = [item for item in output if item.get('type') == 'function_call']
             if calls:
@@ -72,7 +113,9 @@ class OpenAIChat:
                         arguments = json.loads(call.get('arguments', ''))
                     except (ValueError, TypeError):
                         arguments = None
+                    _remaining(deadline)
                     tool_output = catalogue(arguments)
+                    _remaining(deadline)
                     inputs.append({'type': 'function_call_output', 'call_id': call['call_id'],
                                    'output': json.dumps(tool_output, ensure_ascii=False)})
                 continue

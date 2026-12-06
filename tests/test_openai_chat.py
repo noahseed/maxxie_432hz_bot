@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from bot import Bot
 from openai_chat import OpenAIChat, OpenAIError
@@ -10,11 +10,12 @@ from reliability import TaskStore
 class OpenAIClientTests(unittest.TestCase):
     @patch('openai_chat.HTTPSConnection')
     def test_responses_request_and_text_extraction(self, connection):
-        response = connection.return_value.getresponse.return_value
+        response = connection.return_value.getresponse.return_value.__enter__.return_value
         response.status = 200
-        response.read.return_value = json.dumps({'status': 'completed', 'output': [
+        response.isclosed.return_value = False
+        response.read1.side_effect = [json.dumps({'status': 'completed', 'output': [
             {'type': 'reasoning'}, {'type': 'message', 'content': [
-                {'type': 'output_text', 'text': 'Bonjour !'}]}]}).encode()
+                {'type': 'output_text', 'text': 'Bonjour !'}]}]}).encode(), b'']
         self.assertIn('Bonjour !', OpenAIChat('secret', 'test-model').answer('Salut'))
         args = connection.return_value.request.call_args.args
         self.assertEqual(args[:2], ('POST', '/v1/responses'))
@@ -26,13 +27,85 @@ class OpenAIClientTests(unittest.TestCase):
 
     @patch('openai_chat.HTTPSConnection')
     def test_error_does_not_expose_key_or_api_body(self, connection):
-        response = connection.return_value.getresponse.return_value
+        response = connection.return_value.getresponse.return_value.__enter__.return_value
         response.status = 401
-        response.read.return_value = b'sensitive error'
+        response.read1.return_value = b'sensitive error'
         with self.assertRaises(OpenAIError) as error:
             OpenAIChat('secret', 'model').answer('hi')
         self.assertNotIn('secret', str(error.exception))
         self.assertNotIn('sensitive', str(error.exception))
+
+    @patch('openai_chat.HTTPSConnection')
+    def test_budget_is_shared_between_tool_turns_and_http_phases(self, connection):
+        now = [100.0]
+        call = {'type': 'function_call', 'name': 'catalogue',
+                'call_id': 'c1', 'arguments': '{}'}
+        initial = {'status': 'completed', 'output': [call]}
+        final = {'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': 'Terminé'}]}]}
+        first, second = MagicMock(), MagicMock()
+        connection.side_effect = [first, second]
+        for client, data in ((first, initial), (second, final)):
+            response = client.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.isclosed.return_value = False
+            response.read1.side_effect = [json.dumps(data).encode(), b'']
+
+        def catalogue(arguments):
+            now[0] += 18
+            return {'tracks': []}
+
+        with patch('openai_chat.monotonic', side_effect=lambda: now[0]):
+            self.assertIn('Terminé', OpenAIChat('key', 'model').answer('x', catalogue))
+        self.assertEqual([c.kwargs['timeout'] for c in connection.call_args_list], [30, 12])
+        self.assertTrue(all(c.args == (12,) for c in second.sock.settimeout.call_args_list))
+        second.close.assert_called_once()
+
+    @patch.object(OpenAIChat, '_request')
+    def test_no_second_call_after_catalogue_spends_remaining_time(self, request):
+        now = [100.0]
+        request.return_value = {'output': [{'type': 'function_call', 'name': 'catalogue',
+                                           'call_id': 'c1', 'arguments': '{}'}]}
+
+        def catalogue(arguments):
+            now[0] = 131.0
+            return {'tracks': []}
+
+        with patch('openai_chat.monotonic', side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(OpenAIError, 'Délai de réponse IA dépassé'):
+                OpenAIChat('key', 'model').answer('x', catalogue)
+        request.assert_called_once()
+
+    @patch('openai_chat.HTTPSConnection')
+    def test_read_budget_is_not_reset_by_a_partial_http_body(self, connection):
+        now = [100.0]
+        client = connection.return_value
+        response = client.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.isclosed.return_value = False
+
+        def read_chunk(size):
+            now[0] += 17
+            return b'{'
+
+        response.read1.side_effect = read_chunk
+        with patch('openai_chat.monotonic', side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(OpenAIError, 'Délai de réponse IA dépassé'):
+                OpenAIChat('key', 'model').answer('x')
+        self.assertEqual(response.read1.call_count, 2)
+        self.assertEqual(client.sock.settimeout.call_args.args, (13,))
+        client.close.assert_called_once()
+
+    @patch('openai_chat.HTTPSConnection')
+    def test_final_content_length_read_does_not_touch_closed_socket(self, connection):
+        client = connection.return_value
+        response = client.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.isclosed.side_effect = [False, True]
+        response.read1.return_value = json.dumps({'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': 'Bonjour !'}]}]}).encode()
+        self.assertIn('Bonjour !', OpenAIChat('key', 'model').answer('x'))
+        response.read1.assert_called_once()
 
     def test_requires_key_and_model(self):
         with patch.dict('os.environ', {'OPENAI_API_KEY': '', 'OPENAI_MODEL': 'model'}):
